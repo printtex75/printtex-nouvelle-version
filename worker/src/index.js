@@ -73,6 +73,25 @@ const ID_RE = /^[A-Za-z0-9_-]{3,80}$/;
 const TRACK_RE = /^([A-Za-z0-9 ._-]{4,60}|https:\/\/[^\s"'<>]{8,300})$/;
 function sameKey(a, b){ if(a.length !== b.length) return false; let x = 0; for(let i=0;i<a.length;i++) x |= a.charCodeAt(i) ^ b.charCodeAt(i); return x === 0; }
 
+// Met une commande de boutique en file pour l'outil (doublons écartés par numéro). Renvoie 1 si ajoutée.
+async function queueStoreOrder(env, o){
+  if(!o || !ID_RE.test(o.brandId || '') || !o.ref || !Array.isArray(o.lines) || !o.lines.length) return 0;
+  const key = 'storeorders:' + o.brandId;
+  const pending = JSON.parse(await env.SHOPS.get(key) || '[]');
+  const ref = String(o.ref).slice(0,60);
+  if(pending.some(p=>p.ref === ref)) return 0;
+  pending.push({ ref, date: String(o.date || '').slice(0,30), source: String(o.source || '').slice(0,100),
+    lines: o.lines.slice(0,50).map(l=>({ title: String(l.title||'').slice(0,200), variant: String(l.variant||'').slice(0,120), quantity: Math.max(0, Math.min(10000, Number(l.quantity)||0)), options: String(l.options||'').slice(0,300) })) });
+  await env.SHOPS.put(key, JSON.stringify(pending.slice(-300)));
+  return 1;
+}
+// Code de l'adresse de réception d'une marque : HMAC(ROUTINE_KEY, brandId), 32 caractères.
+async function hookCode(env, brandId){
+  const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(env.ROUTINE_KEY), { name:'HMAC', hash:'SHA-256' }, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode('hook:' + brandId)));
+  return [...sig].map(b=> b.toString(16).padStart(2,'0')).join('').slice(0,32);
+}
+
 async function shopify(conf, path){
   const r = await fetch(`https://${conf.shop}/admin/api/${API_VERSION}/${path}`, { headers: { 'X-Shopify-Access-Token': conf.token, 'Accept':'application/json' } });
   if(!r.ok) throw new Error(r.status === 401 || r.status === 403 ? 'Jeton Shopify refusé (vérifiez les autorisations read_orders et read_products)' : 'Shopify a répondu ' + r.status);
@@ -184,19 +203,26 @@ export default {
         if(!routineOk()) return json(env, req, { error:'Clé invalide' }, 403);
         const body = await req.json();
         let added = 0;
-        for(const o of (Array.isArray(body.orders) ? body.orders : []).slice(0, 200)){
-          if(!o || !ID_RE.test(o.brandId || '') || !o.ref || !Array.isArray(o.lines) || !o.lines.length) continue;
-          const key = 'storeorders:' + o.brandId;
-          const pending = JSON.parse(await env.SHOPS.get(key) || '[]');
-          const ref = String(o.ref).slice(0,60);
-          if(pending.some(p=>p.ref === ref)) continue;
-          pending.push({ ref, date: String(o.date || '').slice(0,30), source: String(o.source || '').slice(0,100),
-            lines: o.lines.slice(0,50).map(l=>({ title: String(l.title||'').slice(0,200), variant: String(l.variant||'').slice(0,120), quantity: Math.max(0, Math.min(10000, Number(l.quantity)||0)), options: String(l.options||'').slice(0,300) })) });
-          await env.SHOPS.put(key, JSON.stringify(pending.slice(-300)));
-          added++;
-        }
+        for(const o of (Array.isArray(body.orders) ? body.orders : []).slice(0, 200)) added += await queueStoreOrder(env, o);
         if(body.lastRun) await env.SHOPS.put('routine:lastStoreRun', String(body.lastRun));
         return json(env, req, { ok:true, added });
+      }
+      // Réception directe (sans Gmail) : la boutique Shopify de la marque envoie chaque commande créée
+      // (Paramètres → Notifications → Webhooks, « Création de commande », JSON) à /hook/shopify/<brandId>/<code>.
+      // shortcut: code dérivé de ROUTINE_KEY au lieu de la signature Shopify ; vérifier X-Shopify-Hmac-Sha256 si une boutique partage sa clé.
+      const hook = url.pathname.match(/^\/hook\/shopify\/([A-Za-z0-9_-]{3,80})\/([a-f0-9]{32})$/);
+      if(hook && req.method === 'POST'){
+        if(!env.ROUTINE_KEY || !sameKey(hook[2], await hookCode(env, hook[1]))) return json(env, req, { error:'Adresse invalide' }, 403);
+        const store = JSON.parse(await env.SHOPS.get('store:' + hook[1]) || 'null');
+        const o = await req.json();
+        const wanted = new Set(((store && store.produits) || []).map(p=> String(p.titre).trim().toLowerCase()));
+        const lines = (Array.isArray(o.line_items) ? o.line_items : []).filter(l=> wanted.has(String(l.title||'').trim().toLowerCase())).map(l=>({
+          title: l.title, variant: l.variant_title || '', quantity: l.quantity,
+          options: [l.sku ? 'SKU : ' + l.sku : '', ...(Array.isArray(l.properties) ? l.properties : []).filter(p=> p && p.name && !String(p.name).startsWith('_') && p.value !== '').map(p=> p.name + ' : ' + p.value)].filter(Boolean).join(' · ') }));
+        await env.SHOPS.put('hook:last:' + hook[1], JSON.stringify({ at: new Date().toISOString(), ref: o.name || '', kept: lines.length, total: (o.line_items||[]).length }));
+        // Toujours 200 : Shopify désactive un webhook qui échoue à répétition.
+        if(!o.name || !lines.length) return json(env, req, { ok:true, added:0 });
+        return json(env, req, { ok:true, added: await queueStoreOrder(env, { brandId: hook[1], ref: o.name, date: o.created_at, source: 'Shopify (réception directe)', lines }) });
       }
       if(url.pathname === '/storeorders' && req.method === 'GET'){
         const bid = url.searchParams.get('brandId');
