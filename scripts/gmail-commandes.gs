@@ -2,8 +2,8 @@
 // Tourne chez Google toutes les 15 minutes, ordinateur éteint compris. Rien à changer chez les marques :
 // elles envoient déjà la copie de leurs commandes Shopify à printtex75+commandes@gmail.com.
 // Chaque mail lu reçoit le libellé « printtex-lu ». Seuls les produits cochés par l'atelier sont gardés.
-// Installation : coller ce fichier dans script.google.com, mettre la clé dans Paramètres du projet →
-// Propriétés du script (nom PRINTTEX_KEY), puis exécuter « installer » une fois et autoriser.
+// Installation : coller ce fichier dans script.google.com (avec appsscript.json), exécuter « installer » une fois et autoriser.
+// Pas de clé : le service vérifie auprès de Google que l'appel vient du compte printtex75.
 
 var SERVICE = 'https://printtex-shopify.printtex75.workers.dev';
 var RECHERCHE = 'deliveredto:printtex75+commandes@gmail.com -label:printtex-lu newer_than:10d';
@@ -15,10 +15,8 @@ function installer(){
 }
 
 function appel(chemin, corps){
-  var cle = PropertiesService.getScriptProperties().getProperty('PRINTTEX_KEY');
-  if(!cle) throw new Error('Clé PRINTTEX_KEY absente des propriétés du script');
   var r = UrlFetchApp.fetch(SERVICE + chemin, { method: corps ? 'post' : 'get', contentType: 'application/json',
-    headers: { 'X-Printtex-Key': cle }, payload: corps ? JSON.stringify(corps) : undefined, muteHttpExceptions: true });
+    headers: { Authorization: 'Bearer ' + ScriptApp.getIdentityToken() }, payload: corps ? JSON.stringify(corps) : undefined, muteHttpExceptions: true });
   if(r.getResponseCode() !== 200) throw new Error('Service Printtex : ' + r.getResponseCode() + ' ' + r.getContentText().slice(0, 200));
   return JSON.parse(r.getContentText());
 }

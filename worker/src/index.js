@@ -85,11 +85,15 @@ async function queueStoreOrder(env, o){
   await env.SHOPS.put(key, JSON.stringify(pending.slice(-300)));
   return 1;
 }
-// Code de l'adresse de réception d'une marque : HMAC(ROUTINE_KEY, brandId), 32 caractères.
-async function hookCode(env, brandId){
-  const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(env.ROUTINE_KEY), { name:'HMAC', hash:'SHA-256' }, false, ['sign']);
-  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode('hook:' + brandId)));
-  return [...sig].map(b=> b.toString(16).padStart(2,'0')).join('').slice(0,32);
+// Jeton d'identité Google (ScriptApp.getIdentityToken) : vérifié par Google, accepté seulement pour le compte prévu.
+async function googleRoutine(env, req){
+  const auth = req.headers.get('Authorization') || '';
+  if(!env.ROUTINE_GOOGLE_EMAIL || !auth.startsWith('Bearer ')) return false;
+  const r = await fetch('https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(auth.slice(7)));
+  if(!r.ok) return false;
+  const t = await r.json();
+  return ['https://accounts.google.com', 'accounts.google.com'].includes(t.iss) &&String(t.email_verified) === 'true'
+    && String(t.email || '').toLowerCase() === env.ROUTINE_GOOGLE_EMAIL.toLowerCase() && Number(t.exp) * 1000 > Date.now();
 }
 
 async function shopify(conf, path){
@@ -157,7 +161,8 @@ export default {
         await env.SHOPS.put('brand:' + body.brandId, JSON.stringify({ shop, token, connectedAt: new Date().toISOString() }));
         return json(env, req, { ok:true, shop, shopName: info.shop && info.shop.name });
       }
-      const routineOk = () => env.ROUTINE_KEY && sameKey(req.headers.get('X-Printtex-Key') || '', env.ROUTINE_KEY);
+      // Tâches Printtex : clé X-Printtex-Key, ou jeton d'identité Google du compte ROUTINE_GOOGLE_EMAIL (script Gmail de Printtex).
+      const routineOk = async () => (env.ROUTINE_KEY && sameKey(req.headers.get('X-Printtex-Key') || '', env.ROUTINE_KEY)) || googleRoutine(env, req);
       // Sauvegarde complète avant le lancement : déposée par l'admin, récupérée par la tâche locale puis effacée.
       if(url.pathname === '/backup' && req.method === 'POST'){
         if(!(await checkAdmin(env, req))) return json(env, req, { error:'Réservé à Printtex' }, 403);
@@ -167,7 +172,7 @@ export default {
         return json(env, req, { ok:true, size: text.length });
       }
       if(url.pathname === '/routine/backup' && req.method === 'GET'){
-        if(!routineOk()) return json(env, req, { error:'Clé invalide' }, 403);
+        if(!(await routineOk())) return json(env, req, { error:'Clé invalide' }, 403);
         const text = await env.SHOPS.get('backup:latest');
         if(url.searchParams.get('delete') === '1'){ await env.SHOPS.delete('backup:latest'); return json(env, req, { ok:true }); }
         return new Response(text || '{}', { headers: { 'Content-Type':'application/json; charset=utf-8' } });
@@ -193,36 +198,19 @@ export default {
         return json(env, req, { ok:true });
       }
       if(url.pathname === '/routine/stores' && req.method === 'GET'){
-        if(!routineOk()) return json(env, req, { error:'Clé invalide' }, 403);
+        if(!(await routineOk())) return json(env, req, { error:'Clé invalide' }, 403);
         const list = await env.SHOPS.list({ prefix:'store:' });
         const stores = [];
         for(const k of list.keys){ const v = JSON.parse(await env.SHOPS.get(k.name) || 'null'); if(v) stores.push(v); }
         return json(env, req, { stores, lastRun: await env.SHOPS.get('routine:lastStoreRun') || '' });
       }
       if(url.pathname === '/routine/orders' && req.method === 'POST'){
-        if(!routineOk()) return json(env, req, { error:'Clé invalide' }, 403);
+        if(!(await routineOk())) return json(env, req, { error:'Clé invalide' }, 403);
         const body = await req.json();
         let added = 0;
         for(const o of (Array.isArray(body.orders) ? body.orders : []).slice(0, 200)) added += await queueStoreOrder(env, o);
         if(body.lastRun) await env.SHOPS.put('routine:lastStoreRun', String(body.lastRun));
         return json(env, req, { ok:true, added });
-      }
-      // Réception directe (sans Gmail) : la boutique Shopify de la marque envoie chaque commande créée
-      // (Paramètres → Notifications → Webhooks, « Création de commande », JSON) à /hook/shopify/<brandId>/<code>.
-      // shortcut: code dérivé de ROUTINE_KEY au lieu de la signature Shopify ; vérifier X-Shopify-Hmac-Sha256 si une boutique partage sa clé.
-      const hook = url.pathname.match(/^\/hook\/shopify\/([A-Za-z0-9_-]{3,80})\/([a-f0-9]{32})$/);
-      if(hook && req.method === 'POST'){
-        if(!env.ROUTINE_KEY || !sameKey(hook[2], await hookCode(env, hook[1]))) return json(env, req, { error:'Adresse invalide' }, 403);
-        const store = JSON.parse(await env.SHOPS.get('store:' + hook[1]) || 'null');
-        const o = await req.json();
-        const wanted = new Set(((store && store.produits) || []).map(p=> String(p.titre).trim().toLowerCase()));
-        const lines = (Array.isArray(o.line_items) ? o.line_items : []).filter(l=> wanted.has(String(l.title||'').trim().toLowerCase())).map(l=>({
-          title: l.title, variant: l.variant_title || '', quantity: l.quantity,
-          options: [l.sku ? 'SKU : ' + l.sku : '', ...(Array.isArray(l.properties) ? l.properties : []).filter(p=> p && p.name && !String(p.name).startsWith('_') && p.value !== '').map(p=> p.name + ' : ' + p.value)].filter(Boolean).join(' · ') }));
-        await env.SHOPS.put('hook:last:' + hook[1], JSON.stringify({ at: new Date().toISOString(), ref: o.name || '', kept: lines.length, total: (o.line_items||[]).length }));
-        // Toujours 200 : Shopify désactive un webhook qui échoue à répétition.
-        if(!o.name || !lines.length) return json(env, req, { ok:true, added:0 });
-        return json(env, req, { ok:true, added: await queueStoreOrder(env, { brandId: hook[1], ref: o.name, date: o.created_at, source: 'Shopify (réception directe)', lines }) });
       }
       if(url.pathname === '/storeorders' && req.method === 'GET'){
         const bid = url.searchParams.get('brandId');
@@ -250,13 +238,13 @@ export default {
         return json(env, req, { ok:true, count: list.length });
       }
       if(url.pathname === '/routine/ruptures' && req.method === 'GET'){
-        if(!routineOk()) return json(env, req, { error:'Clé invalide' }, 403);
+        if(!(await routineOk())) return json(env, req, { error:'Clé invalide' }, 403);
         const r = JSON.parse(await env.SHOPS.get('ruptures') || '{"ruptures":[]}');
         r.lastRun = await env.SHOPS.get('routine:lastRun') || '';
         return json(env, req, r);
       }
       if(url.pathname === '/routine/updates' && req.method === 'POST'){
-        if(!routineOk()) return json(env, req, { error:'Clé invalide' }, 403);
+        if(!(await routineOk())) return json(env, req, { error:'Clé invalide' }, 403);
         const body = await req.json();
         const pending = JSON.parse(await env.SHOPS.get('updates') || '[]');
         const keys = ['restockOrderedAt', 'restockEta', 'restockTracking'];
