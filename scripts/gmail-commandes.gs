@@ -6,7 +6,7 @@
 // Pas de clé : le service vérifie auprès de Google que l'appel vient du compte printtex75.
 
 var SERVICE = 'https://printtex-shopify.printtex75.workers.dev';
-var RECHERCHE = 'deliveredto:printtex75+commandes@gmail.com -label:printtex-lu newer_than:10d';
+var RECHERCHE = 'deliveredto:printtex75+commandes@gmail.com -label:printtex-lu newer_than:10d after:2026/11/18';
 
 function installer(){
   ScriptApp.getProjectTriggers().forEach(function(t){ ScriptApp.deleteTrigger(t); });

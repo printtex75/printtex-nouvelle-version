@@ -1,0 +1,24 @@
+# Service DÉFINITIF de l'outil Printtex en service (vraies données : brands, adminNotes)
+# Déployer : npx.cmd wrangler@4 deploy -c wrangler.production.toml (dans ce dossier)
+# Secrets (jamais dans ce fichier) : BREVO_API_KEY (collé par Karim dans Cloudflare), ROUTINE_KEY
+name = "printtex-shopify"
+main = "src/index.js"
+compatibility_date = "2026-10-01"
+
+[vars]
+ALLOWED_ORIGINS = "https://printtex75.github.io"
+FIREBASE_PROJECT = "printtex-commande"
+BRANDS_COLLECTION = "brands"
+ADMIN_COLLECTION = "adminNotes"
+MAIL_FROM_NAME = "Printtex"
+MAIL_FROM = "printtex75@gmail.com"
+MAIL_REPLY_TO = "printtex75@gmail.com"
+ROUTINE_GOOGLE_EMAIL = "printtex75@gmail.com"
+
+[[kv_namespaces]]
+binding = "SHOPS"
+id = "12d7e7ce9c1a4ffc95402a57b3203e97"
+
+# Récapitulatif « commandes prêtes » : 15 h UTC = 16 h à Paris en hiver (17 h en été)
+[triggers]
+crons = ["0 15 * * *"]
